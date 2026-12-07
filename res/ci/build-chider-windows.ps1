@@ -14,7 +14,7 @@ Start-Transcript -LiteralPath (Join-Path $dist 'build.log') -Force
 
 function Invoke-Native {
     param([string]$Program, [string[]]$Arguments)
-    & $Program @Arguments
+    & $Program @Arguments | ForEach-Object { Write-Output $_ }
     if ($LASTEXITCODE -ne 0) {
         throw "$Program exited with $LASTEXITCODE"
     }
