@@ -1,0 +1,198 @@
+name: ChiDer Windows x64 portable
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [chider/windows-release]
+    paths:
+      - .github/workflows/chider-windows.yml
+      - .github/patches/**
+      - Cargo.toml
+      - Cargo.lock
+      - build.rs
+      - build.py
+      - src/**
+      - libs/**
+      - flutter/**
+      - res/**
+      - vcpkg.json
+      - .cargo/**
+
+permissions:
+  contents: read
+
+concurrency:
+  group: chider-windows-x64
+  cancel-in-progress: false
+
+env:
+  RUST_VERSION: "1.75"
+  FLUTTER_VERSION: "3.24.5"
+  LLVM_VERSION: "15.0.6"
+  VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
+  VCPKG_CMAKE_VERSION: "4.3.0"
+  VCPKG_BINARY_SOURCES: clear
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  bridge:
+    name: Standard native bridge (Flutter 3.22.3)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+          submodules: recursive
+
+      # Same generator and lockfile patch as bridge.yml, with only the x64 bridge.
+      - name: Install bridge prerequisites
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y ca-certificates clang cmake curl gcc git g++ libclang-dev libgtk-3-dev llvm-dev nasm ninja-build pkg-config wget
+
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: x86_64-unknown-linux-gnu
+          components: rustfmt
+
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          channel: stable
+          flutter-version: "3.22.3"
+          cache: false
+
+      - name: Install pinned bridge generator
+        run: |
+          cargo install cargo-expand --version 1.0.95 --locked
+          cargo install flutter_rust_bridge_codegen --version 1.80.1 --features uuid --locked
+          sed -i -e 's/extended_text: 14.0.0/extended_text: 13.0.0/g' flutter/pubspec.yaml
+          git apply .github/patches/flutter_3.22_bridge_pubspec.lock.diff
+          cd flutter
+          flutter pub get --enforce-lockfile
+
+      - name: Generate native bridge in CI
+        run: |
+          ~/.cargo/bin/flutter_rust_bridge_codegen --rust-input ./src/flutter_ffi.rs --dart-output ./flutter/lib/generated_bridge.dart --c-output ./flutter/macos/Runner/bridge_generated.h
+          cp ./flutter/macos/Runner/bridge_generated.h ./flutter/ios/Runner/bridge_generated.h
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: chider-native-bridge
+          if-no-files-found: error
+          retention-days: 7
+          path: |
+            src/bridge_generated.rs
+            src/bridge_generated.io.rs
+            flutter/lib/generated_bridge.dart
+            flutter/lib/generated_bridge.freezed.dart
+            flutter/macos/Runner/bridge_generated.h
+            flutter/ios/Runner/bridge_generated.h
+
+  windows:
+    name: Windows x64 single EXE
+    needs: bridge
+    runs-on: windows-2022
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+          submodules: recursive
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: chider-native-bridge
+          path: ./
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - uses: KyleMayes/install-llvm-action@ebc0426251bc40c7cd31162802432c68818ab8f0 # v2.0.9
+        with:
+          version: ${{ env.LLVM_VERSION }}
+
+      - uses: subosito/flutter-action@2783a3f08e1baf891508463f8c6653c258246225 # v2.12.0
+        id: flutter
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          architecture: x64
+          cache: false
+
+      - name: Install pinned RustDesk Flutter engine
+        shell: pwsh
+        run: |
+          flutter doctor -v
+          flutter precache --windows
+          if ($LASTEXITCODE -ne 0) { throw 'Flutter Windows precache failed' }
+          Invoke-WebRequest -Uri https://github.com/rustdesk/engine/releases/download/main/windows-x64-release.zip -OutFile "$env:RUNNER_TEMP/engine.zip"
+          if ((Get-FileHash "$env:RUNNER_TEMP/engine.zip" -Algorithm SHA256).Hash -ne 'ec8cabf36ee4ff24c8d98de25b00e70781eb03876265aee84d0fe554a110036e') { throw 'Flutter engine SHA-256 mismatch' }
+          Expand-Archive -LiteralPath "$env:RUNNER_TEMP/engine.zip" -DestinationPath "$env:RUNNER_TEMP/chider-engine"
+          $flutterRoot = '${{ steps.flutter.outputs.CACHE-PATH }}'
+          Copy-Item "$env:RUNNER_TEMP/chider-engine/*" "$flutterRoot/bin/cache/artifacts/engine/windows-x64-release/" -Recurse -Force
+
+      - name: Apply upstream Flutter SDK patch
+        shell: bash
+        run: |
+          flutter_root="$(dirname "$(dirname "$(which flutter)")")"
+          git -C "$flutter_root" apply "$GITHUB_WORKSPACE/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff"
+
+      - name: Resolve Flutter dependencies
+        working-directory: flutter
+        run: flutter pub get --enforce-lockfile
+
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: x86_64-pc-windows-msvc
+          components: rustfmt
+
+      - uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2 # v11
+        with:
+          vcpkgDirectory: C:\vcpkg
+          vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+          doNotCache: true
+
+      - name: Build pinned native dependencies
+        shell: bash
+        env:
+          VCPKG_DEFAULT_HOST_TRIPLET: x64-windows-static
+        run: |
+          "$VCPKG_ROOT/vcpkg" install --triplet x64-windows-static --x-install-root="$VCPKG_ROOT/installed"
+
+      - uses: microsoft/setup-msbuild@6fb02220983dee41ce7ae257b6f4d8f9bf5ed4ce # v2
+
+      - name: Build pinned privacy mode helper
+        shell: pwsh
+        run: |
+          git clone https://github.com/rustdesk-org/RustDeskTempTopMostWindow "$env:RUNNER_TEMP/RustDeskTempTopMostWindow"
+          if ($LASTEXITCODE -ne 0) { throw 'Privacy helper clone failed' }
+          git -C "$env:RUNNER_TEMP/RustDeskTempTopMostWindow" checkout ecd8d6a139eee76845ea66423fb739af450fda90
+          if ($LASTEXITCODE -ne 0) { throw 'Privacy helper checkout failed' }
+          msbuild "$env:RUNNER_TEMP/RustDeskTempTopMostWindow/WindowInjection/WindowInjection.vcxproj" -p:Configuration=Release -p:Platform=x64 /p:TargetVersion=Windows10
+          if ($LASTEXITCODE -ne 0) { throw 'Privacy helper build failed' }
+
+      - name: Build Flutter Windows app and package ChiDer.exe
+        shell: pwsh
+        run: ./res/ci/build-chider-windows.ps1 -PrivacyHelper "$env:RUNNER_TEMP/RustDeskTempTopMostWindow/WindowInjection/x64/Release/WindowInjection.dll"
+
+      - name: Upload single EXE and build evidence
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ChiDer-windows-x64
+          path: dist/chider/*
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload diagnostic logs
+        if: failure()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: chider-windows-diagnostics
+          retention-days: 7
+          path: |
+            dist/chider/build.log
+            C:/vcpkg/buildtrees/**/*.log

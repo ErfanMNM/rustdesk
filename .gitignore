@@ -17,6 +17,10 @@ cert.pfx
 *png
 *svg
 *jpg
+!/res/chider-logo.png
+!/res/chider-icon.png
+!/flutter/assets/icon.png
+!/flutter/assets/logo.png
 sciter.dll
 **pdb
 src/bridge_generated.rs
